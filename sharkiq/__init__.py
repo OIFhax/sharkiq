@@ -6,6 +6,7 @@ from .exc import (
     SharkIqAuthExpiringError,
     SharkIqNotAuthedError,
     SharkIqAuthError,
+    SharkIqReauthRequiredError,
     SharkIqReadOnlyPropertyError,
 )
 from .sharkiq import OperatingModes, PowerModes,  Properties, SharkIqVacuum

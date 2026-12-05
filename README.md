@@ -17,6 +17,29 @@ pip install sharkiq
 ## Usage
 Examples can be found in the [examples directory](examples/).
 
+### Browser sign-in
+
+Use the authorization-code flow to sign in on Shark's own page. For each attempt,
+keep the verifier and state private until the browser returns the complete redirect
+URL. Pass that URL, the original state and the same region to the callback parser.
+
+```python
+verifier, challenge = Auth0Client.generate_pkce_pair()
+state = Auth0Client.generate_state()
+login_url = Auth0Client.build_authorize_url(europe, challenge, state)
+# Show login_url to the account owner. Collect the redirect URL privately.
+code = Auth0Client.parse_callback(redirect_url, state, europe)
+api = get_ayla_api(websession=session, europe=europe, on_auth0_token_update=save_token)
+await api.async_sign_in_with_code(code, verifier)
+```
+
+Store the refresh token in a private credential store from the synchronous
+`save_token` callback. On the next start, pass the saved value as
+`auth0_refresh_token` and the same callback to `get_ayla_api()`, then await
+`api.async_sign_in()`. The callback receives each rotated token as soon as
+Shark returns it. If the SDK raises `SharkIqReauthRequiredError`, ask the
+account owner to sign in again.
+
 ## Documentation
 You can view the latest documentation [here](https://sharkiqlibs.github.io/sharkiq/).
 

@@ -7,13 +7,15 @@ found at:
     - https://docs.aylanetworks.com/cloud-services/api-browser/
 """
 
+import asyncio
+
 import aiohttp
 import requests
 
 from auth0.authentication import GetToken
 from auth0.asyncify import asyncify
 from datetime import datetime, timedelta
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 from .auth0 import Auth0Client
 from .const import (
     DEVICE_URL,
@@ -35,7 +37,12 @@ from .const import (
     EU_AUTH0_TOKEN_URL,
     EU_AUTH0_CLIENT_ID
 )
-from .exc import SharkIqAuthError, SharkIqAuthExpiringError, SharkIqNotAuthedError
+from .exc import (
+    SharkIqAuthError,
+    SharkIqAuthExpiringError,
+    SharkIqNotAuthedError,
+    SharkIqReauthRequiredError,
+)
 from .fallback_auth import FallbackAuth
 from .sharkiq import SharkIqVacuum
 
@@ -43,45 +50,48 @@ _session = None
 
 
 def get_ayla_api(
-    username: str,
-    password: str,
+    username: Optional[str] = None,
+    password: Optional[str] = None,
     websession: Optional[aiohttp.ClientSession] = None,
     europe: bool = False,
     verify_ssl: bool = True,
+    auth0_refresh_token: Optional[str] = None,
+    on_auth0_token_update: Optional[Callable[[str], None]] = None,
 ):
     """
     Get an AylaApi object.
 
+    The recommended way to authenticate is a browser sign-in: leave ``password`` unset,
+    then either pass the ``auth0_refresh_token`` saved from an earlier sign-in and call
+    ``async_sign_in()``, or call ``async_sign_in_with_code()`` with the code from a new
+    browser sign-in (see ``Auth0Client.build_authorize_url``).
+
     Args:
-        username: The email address of the user.
-        password: The password of the user.
+        username: The email address of the user.  Optional for browser sign-in.
+        password: The password of the user.  Only used by the legacy scripted login,
+            which Auth0 may flag as suspicious and answer by locking the account.
         websession: A websession to use for the API.  If None, a new session will be created.
         europe: If True, use the EU login URL and app ID/secret.
+        verify_ssl: Set False to skip TLS certificate verification.
+        auth0_refresh_token: Refresh token saved from an earlier browser sign-in.
+        on_auth0_token_update: Called with the new refresh token whenever Auth0 issues
+            one.  Persist it, since the previous token may stop working.
 
     Returns:
         An AylaApi object.
     """
-    if europe:
-        return AylaApi(
-            username,
-            password,
-            EU_SHARK_APP_ID,
-            EU_AUTH0_CLIENT_ID,
-            EU_SHARK_APP_SECRET,
-            websession=websession,
-            europe=europe,
-            verify_ssl=verify_ssl,
-        )
-    else:
-        return AylaApi(
-            username,
-            password,
-            SHARK_APP_ID,
-            AUTH0_CLIENT_ID,
-            SHARK_APP_SECRET,
-            websession=websession,
-            verify_ssl=verify_ssl,
-        )
+    return AylaApi(
+        username,
+        password,
+        EU_SHARK_APP_ID if europe else SHARK_APP_ID,
+        EU_AUTH0_CLIENT_ID if europe else AUTH0_CLIENT_ID,
+        EU_SHARK_APP_SECRET if europe else SHARK_APP_SECRET,
+        websession=websession,
+        europe=europe,
+        verify_ssl=verify_ssl,
+        auth0_refresh_token=auth0_refresh_token,
+        on_auth0_token_update=on_auth0_token_update,
+    )
 
 
 class AylaApi:
@@ -89,14 +99,16 @@ class AylaApi:
 
     def __init__(
             self,
-            email: str,
-            password: str,
+            email: Optional[str],
+            password: Optional[str],
             app_id: str,
             auth0_client_id: str,
             app_secret: str,
             websession: Optional[aiohttp.ClientSession] = None,
             europe: bool = False,
-            verify_ssl: bool = True):
+            verify_ssl: bool = True,
+            auth0_refresh_token: Optional[str] = None,
+            on_auth0_token_update: Optional[Callable[[str], None]] = None):
         """
         Initialize the AylaApi object.
 
@@ -107,10 +119,15 @@ class AylaApi:
             app_secret: The app secret of the Ayla app.
             websession: A websession to use for the API.  If None, a new session will be created.
             europe: If True, use the EU login URL and app ID/secret.
+            auth0_refresh_token: Refresh token saved from an earlier browser sign-in.
+            on_auth0_token_update: Called with the new refresh token whenever Auth0 issues one.
         """
         self._email = email
         self._password = password
         self._auth0_id_token = None  # type: Optional[str]
+        self._auth0_refresh_token = auth0_refresh_token
+        self._on_auth0_token_update = on_auth0_token_update
+        self._auth0_lock: Optional[asyncio.Lock] = None
         self._access_token = None  # type: Optional[str]
         self._refresh_token = None  # type: Optional[str]
         self._auth_expiration = None  # type: Optional[datetime]
@@ -213,15 +230,28 @@ class AylaApi:
             status_code: The status code of the login response.
             login_result: The result of the login response.
         """
-        if status_code == 404:
+        if not isinstance(login_result, dict):
+            raise SharkIqAuthError(f"Ayla sign-in failed: HTTP {status_code}")
+        if status_code == 404 and isinstance(login_result.get("errors"), str):
             raise SharkIqAuthError(login_result["errors"] + " (Confirm app_id and app_secret are correct)")
-        elif status_code == 401:
+        elif status_code == 401 and isinstance(login_result.get("errors"), str):
             raise SharkIqAuthError(login_result["errors"])
-
-        self._access_token = login_result["access_token"]
-        self._refresh_token = login_result["refresh_token"]
-        self._auth_expiration = datetime.now() + timedelta(seconds=login_result["expires_in"])
-        self._is_authed = (status_code < 400)
+        access_token = login_result.get("access_token")
+        refresh_token = login_result.get("refresh_token")
+        expires_in = login_result.get("expires_in")
+        if (not 200 <= status_code < 300
+                or not isinstance(access_token, str) or not access_token
+                or not isinstance(refresh_token, str) or not refresh_token
+                or type(expires_in) not in (int, float)):
+            raise SharkIqAuthError(f"Ayla sign-in failed: HTTP {status_code}")
+        try:
+            expiration = datetime.now() + timedelta(seconds=expires_in)
+        except (OverflowError, ValueError):
+            raise SharkIqAuthError(f"Ayla sign-in returned an invalid expiry: HTTP {status_code}") from None
+        self._access_token = access_token
+        self._refresh_token = refresh_token
+        self._auth_expiration = expiration
+        self._is_authed = True
 
     def _set_id_token(self, status_code: int, login_result: Dict):
         """
@@ -231,15 +261,20 @@ class AylaApi:
             status_code: The status code of the login response.
             login_result: The result of the login response.
         """
-        if status_code == 401 and login_result["error"] == "requires_verification":
-
-            raise SharkIqAuthError(login_result["error_description"] + ". Auth request flagged for verification.")
-        elif status_code == 401:
-            raise SharkIqAuthError(login_result["error_description"] + ". Confirm credentials are correct.")
-        elif status_code == 400 or status_code == 403:
-            raise SharkIqAuthError(login_result["error_description"])
-        
-        self._auth0_id_token = login_result["id_token"]
+        if not isinstance(login_result, dict):
+            raise SharkIqAuthError(f"Auth0 sign-in failed: HTTP {status_code}")
+        description = login_result.get("error_description")
+        if isinstance(description, str):
+            if status_code == 401 and login_result.get("error") == "requires_verification":
+                raise SharkIqAuthError(description + ". Auth request flagged for verification.")
+            if status_code == 401:
+                raise SharkIqAuthError(description + ". Confirm credentials are correct.")
+            if status_code in (400, 403):
+                raise SharkIqAuthError(description)
+        token = login_result.get("id_token")
+        if not 200 <= status_code < 300 or not isinstance(token, str) or not token:
+            raise SharkIqAuthError(f"Auth0 sign-in failed: HTTP {status_code}")
+        self._auth0_id_token = token
 
     async def async_set_cookie(self):
         """
@@ -305,33 +340,135 @@ class AylaApi:
                 return await self._legacy_cookie_sign_in(ayla_client, force_auth0_sdk=True)
             raise err
 
+    @property
+    def auth0_refresh_token(self) -> Optional[str]:
+        """
+        The Auth0 refresh token from a browser sign-in, to be saved for next time.
+
+        Returns:
+            The refresh token, or None if no browser sign-in has happened.
+        """
+        return self._auth0_refresh_token
+
+    @property
+    def auth0_id_token(self) -> Optional[str]:
+        """
+        The current Auth0 id_token, which also authenticates to Shark's newer device service.
+        """
+        return self._auth0_id_token
+
+    @property
+    def auth0_token_expiring_soon(self) -> bool:
+        """Return whether the current ID token is absent or expires within five minutes."""
+        if not self._auth0_id_token:
+            return True
+        expires_at = Auth0Client.decode_id_token_claims(self._auth0_id_token).get("exp")
+        if not isinstance(expires_at, (int, float)):
+            return False
+        return datetime.now().timestamp() >= expires_at - 300
+
+    @property
+    def email(self) -> Optional[str]:
+        """
+        The account's email address, as given or as reported by Auth0 after sign-in.
+        """
+        return self._email
+
+    def _store_auth0_tokens(self, token_data: Dict):
+        """
+        Keep the tokens from an Auth0 token response.
+
+        Args:
+            token_data: The response of a code exchange or token refresh.
+        """
+        self._auth0_id_token = token_data["id_token"]
+        email = Auth0Client.decode_id_token_claims(self._auth0_id_token).get("email")
+        if isinstance(email, str) and email:
+            self._email = email
+        new_refresh_token = token_data.get("refresh_token")
+        if isinstance(new_refresh_token, str) and new_refresh_token and new_refresh_token != self._auth0_refresh_token:
+            self._auth0_refresh_token = new_refresh_token
+            if self._on_auth0_token_update is not None:
+                self._on_auth0_token_update(new_refresh_token)
+
+    @property
+    def _browser_auth_lock(self) -> asyncio.Lock:
+        """Create the lock on the event loop that performs the first token exchange."""
+        if self._auth0_lock is None:
+            self._auth0_lock = asyncio.Lock()
+        return self._auth0_lock
+
+    async def async_sign_in_with_code(self, code: str, code_verifier: str):
+        """
+        Finish a browser sign-in and authenticate to the Ayla API.
+
+        Args:
+            code: The authorization code, from ``Auth0Client.parse_callback``.
+            code_verifier: The verifier half of the PKCE pair used for the login URL.
+
+        Returns:
+            The Ayla access token.  ``auth0_refresh_token`` is set afterwards.
+        """
+        async with self._browser_auth_lock:
+            ayla_client = await self.ensure_session()
+            token_data = await Auth0Client.exchange_code(
+                ayla_client, self.europe, code, code_verifier, verify_ssl=self.verify_ssl
+            )
+            if not isinstance(token_data.get("refresh_token"), str) or not token_data["refresh_token"]:
+                raise SharkIqAuthError("Auth0 did not return a refresh token")
+            self._store_auth0_tokens(token_data)
+            return await self._ayla_token_sign_in(ayla_client)
+
     async def async_sign_in(self):
         """
         Authenticate to Ayla API asynchronously.
 
-        Uses the cross-origin Auth0 flow (do_auth0_login) which bypasses
-        Auth0's bot detection.  The direct password grant is no longer used
-        because Auth0 rejects it with "requires_verification" (CAPTCHA),
-        which locks the account after a few attempts.
+        Browser-authorized clients refresh their stored token. Clients created with
+        only a username and password use their existing sign-in flow.
+
+        Raises:
+            SharkIqReauthRequiredError: A new browser sign-in is needed.
+            SharkIqAuthError: Any other authentication failure.
         """
+        if self._auth0_refresh_token:
+            # A refresh token can rotate on every use. A second request must use its successor.
+            async with self._browser_auth_lock:
+                return await self._refresh_browser_session()
+        if self._password is None or self._email is None:
+            raise SharkIqReauthRequiredError("Sign in with a browser first")
+
         ayla_client = await self.ensure_session()
-
         await self._legacy_cookie_sign_in(ayla_client)
+        return await self._ayla_token_sign_in(ayla_client, legacy=True)
 
-        # Step 2: Ayla token_sign_in exchange
+    async def _refresh_browser_session(self):
+        """Refresh the signed-in browser session and exchange the new ID token."""
+        ayla_client = await self.ensure_session()
+        token_data = await Auth0Client.refresh_tokens(
+            ayla_client, self.europe, self._auth0_refresh_token, verify_ssl=self.verify_ssl
+        )
+        self._store_auth0_tokens(token_data)
+        return await self._ayla_token_sign_in(ayla_client)
+
+    async def _ayla_token_sign_in(self, ayla_client: aiohttp.ClientSession, *, legacy: bool = False):
+        """
+        Exchange the Auth0 id_token for Ayla credentials.
+
+        Returns:
+            The Ayla access token.
+        """
         login_data = self._login_data
         login_url = f"{EU_LOGIN_URL if self.europe else LOGIN_URL}/api/v1/token_sign_in"
+        request_options = {"headers": self._ayla_login_headers} if legacy else {"allow_redirects": False}
         async with ayla_client.post(
-            login_url,
-            json=login_data,
-            headers=self._ayla_login_headers,
-            ssl=self.verify_ssl,
-            timeout=15,
+            login_url, json=login_data, ssl=self.verify_ssl, timeout=15, **request_options
         ) as r2:
+            if not legacy and not 200 <= r2.status < 300:
+                raise SharkIqAuthError(f"Ayla sign-in failed: HTTP {r2.status}")
             try:
                 login_json = await r2.json()
-            except Exception:
-                login_json = {"errors": await r2.text()}
+            except (aiohttp.ContentTypeError, ValueError):
+                login_json = {"errors": await r2.text()} if legacy else {}
             self._set_credentials(r2.status, login_json)
         return self._access_token
 
@@ -342,7 +479,12 @@ class AylaApi:
         """
         refresh_data = {"user": {"refresh_token": self._refresh_token}}
         ayla_client = await self.ensure_session()
-        async with ayla_client.post(f"{EU_LOGIN_URL if self.europe else LOGIN_URL:s}/users/refresh_token.json", json=refresh_data, headers=self._ayla_login_headers) as resp:
+        url = f"{EU_LOGIN_URL if self.europe else LOGIN_URL}/users/refresh_token.json"
+        options = ({"ssl": self.verify_ssl, "allow_redirects": False} if self._auth0_refresh_token
+                   else {"headers": self._ayla_login_headers})
+        async with ayla_client.post(url, json=refresh_data, **options) as resp:
+            if self._auth0_refresh_token and not 200 <= resp.status < 300:
+                raise SharkIqAuthError(f"Ayla token refresh failed: HTTP {resp.status}")
             self._set_credentials(resp.status, await resp.json())
 
     @property

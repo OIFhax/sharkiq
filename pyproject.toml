@@ -22,7 +22,7 @@ classifiers = [
 ]
 dependencies = [
     "aiohttp>=3.8.1",
-    "auth0-python>=4.10.0",
+    "auth0-python>=4.10.0,<5",
     "requests>=2.27.1",
 ]
 
