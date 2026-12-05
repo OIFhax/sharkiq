@@ -40,6 +40,25 @@ Store the refresh token in a private credential store from the synchronous
 Shark returns it. If the SDK raises `SharkIqReauthRequiredError`, ask the
 account owner to sign in again.
 
+## Device discovery
+
+After signing in, call `await api.async_get_devices()` to list devices on Ayla.
+Accounts on Shark’s newer device service may return an empty Ayla list.
+Use the same signed-in client to list those vacuums:
+
+```python
+from sharkiq import SkegoxApi
+
+vacuums = await SkegoxApi(api).async_get_devices()
+for vacuum in vacuums:
+    print(vacuum.name, vacuum.state.value)
+```
+
+The newer device client is adapted from the MIT-licensed browser-sign-in
+branch of [An-nym-us/sharkiq](https://github.com/An-nym-us/sharkiq/tree/4f2c18a19f30611d95da2bc71684cd270d71f0a3).
+The device protocol was also documented by [shark2mqtt](https://github.com/CamSoper/shark2mqtt)
+and [sharkiqlibs/sharkiq PR 153](https://github.com/sharkiqlibs/sharkiq/pull/153).
+
 ## Documentation
 You can view the latest documentation [here](https://sharkiqlibs.github.io/sharkiq/).
 

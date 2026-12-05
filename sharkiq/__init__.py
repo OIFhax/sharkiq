@@ -8,8 +8,11 @@ from .exc import (
     SharkIqAuthError,
     SharkIqReauthRequiredError,
     SharkIqReadOnlyPropertyError,
+    SkegoxApiError,
 )
 from .sharkiq import OperatingModes, PowerModes,  Properties, SharkIqVacuum
+
+from .skegox import SkegoxApi, SkegoxVacuum, VacuumState
 
 try:
     from importlib.metadata import version, PackageNotFoundError

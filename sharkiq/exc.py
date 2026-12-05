@@ -39,6 +39,10 @@ class SharkIqNotAuthedError(SharkIqError):
         super().__init__(msg, *args)
 
 
+class SkegoxApiError(SharkIqError):
+    """The Shark device service could not complete a request."""
+
+
 class SharkIqReadOnlyPropertyError(SharkIqError):
     """Tried to set a read-only property"""
     pass

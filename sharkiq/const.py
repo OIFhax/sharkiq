@@ -20,3 +20,9 @@ EU_DEVICE_URL = "https://ads-eu.aylanetworks.com"
 EU_LOGIN_URL = "https://user-field-eu.aylanetworks.com"
 EU_SHARK_APP_ID = "android_shark_prod-lg-id"
 EU_SHARK_APP_SECRET = "android_shark_prod-xuf9mlHOo0p3Ty5bboFROSyRBlE"
+
+# Regional endpoints and public client identifiers for the Shark device service.
+SKEGOX_URL = "https://stakra.slatra.thor.skegox.com"
+SKEGOX_API_KEY = "QQdbSrgicK2PxvACI1a2P5AN2xgO78Lw1VvnYczb"
+EU_SKEGOX_URL = "https://stakra.rannsaka.thor.skegox.com"
+EU_SKEGOX_API_KEY = "T5m8d45crZDV9I5aCEZr4n2gSqJW64r2RNXqqhh1"
